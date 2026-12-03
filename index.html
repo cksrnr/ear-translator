@@ -163,7 +163,7 @@
   <button id="big">통역 시작</button>
   <div class="err" id="err" hidden></div>
   <details class="diag" id="diag">
-    <summary>진단 기록 (문제가 생기면 이 부분을 캡처해 주십시오) · v2</summary>
+    <summary>진단 기록 (문제가 생기면 이 부분을 캡처해 주십시오) · v3</summary>
     <div class="diag-row">
       <button id="test-tr">번역·음성 시험</button>
       <button id="copy-log">기록 복사</button>
@@ -272,9 +272,29 @@
     u.lang = 'ko-KR';
     if (koVoice) u.voice = koVoice;
     u.rate = $('opt-fast').checked ? 1.25 : 1.0;
-    u.onerror = (e) => log('음성 출력 오류: ' + (e.error || '알 수 없음'));
+    // 아이폰은 소리를 내는 동안 마이크 입력이 끊기므로, 말하는 동안 듣기를 잠시 멈추고 끝나면 다시 듣는다
+    speaking++;
+    pauseRec();
+    const done = (why) => {
+      speaking = Math.max(0, speaking - 1);
+      log('음성 출력 ' + why);
+      if (speaking === 0) resumeRec();
+    };
+    u.onend = () => done('끝');
+    u.onerror = (e) => done('오류: ' + (e.error || '알 수 없음'));
     speechSynthesis.speak(u);
     log('음성 출력 요청 (한국어 음성 ' + (koVoice ? koVoice.name : '기본') + ')');
+  }
+  let speaking = 0;
+  function pauseRec() {
+    if (rec) { const r = rec; rec = null; try { r.abort(); } catch (e) {} log('듣기 잠시 멈춤 (번역 음성 재생 중)'); }
+    if (running) { setStatus('번역 읽는 중', true); }
+  }
+  function resumeRec() {
+    if (running && !rec) {
+      setStatus(LANGS[lang].label + ' 듣는 중', true);
+      setTimeout(() => { if (running && !rec && speaking === 0) { try { startRec(); } catch (e) { log('다시 듣기 실패: ' + e.message); } } }, 250);
+    }
   }
 
   // ---- 번역 ----
@@ -365,17 +385,21 @@
     };
     rec.onerror = (ev) => {
       log('음성 인식 오류: ' + ev.error + (ev.message ? ' / ' + ev.message : ''));
+      if (ev.error === 'audio-capture') log('→ 마이크 입력이 끊겼습니다. 자동으로 다시 시작합니다.');
       if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
         showErr('마이크 또는 음성 인식이 허용되지 않았습니다. 설정 > Safari > 마이크, 그리고 설정 > Siri에서 받아쓰기/Siri 허용 여부를 확인해 주십시오.');
         stopAll();
       }
     };
+    const me = rec;
     rec.onend = () => {
-      log('음성 인식 종료' + (running ? ' → 다시 시작' : ''));
       clearTimeout(silenceTimer);
       commit();
+      const restart = running && speaking === 0 && rec === me;
+      log('음성 인식 종료' + (restart ? ' → 다시 시작' : ''));
       $('live').textContent = running ? '듣는 중…' : '상대방 말이 여기에 실시간으로 표시됩니다.';
-      if (running) setTimeout(() => { if (running) { try { startRec(); } catch (e) {} } }, 150);
+      if (rec === me) rec = null;
+      if (restart) setTimeout(() => { if (running && !rec && speaking === 0) { try { startRec(); } catch (e) {} } }, 150);
     };
     rec.start();
     log('음성 인식 시작 요청');
@@ -393,10 +417,21 @@
     setStatus(LANGS[lang].label + ' 듣는 중', true);
     $('live').textContent = '듣는 중…';
     log('시작 버튼 · 음성 인식 지원: ' + (SR ? '예' : '아니오') + ' · ' + navigator.userAgent.replace(/.*(iPhone OS [\d_]+).*?(Version\/[\d.]+)?.*/, '$1 $2'));
-    try { startRec(); } catch (e) { showErr('음성 인식을 시작하지 못했습니다: ' + e.message); stopAll(); return; }
-    // iOS는 버튼을 누른 순간에만 음성 출력을 허용하므로 소리 없이 한 번 재생해 둠
+    const go = () => {
+      if (!running || rec) return;
+      try { startRec(); } catch (e) { showErr('음성 인식을 시작하지 못했습니다: ' + e.message); stopAll(); }
+    };
+    // iOS는 버튼을 누른 순간에만 음성 출력을 허용하므로, 소리 없이 한 번 재생을 마친 뒤에 듣기를 시작
     if ('speechSynthesis' in window && $('opt-voice').checked) {
-      try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch (e) {}
+      try {
+        const u = new SpeechSynthesisUtterance(' '); u.volume = 0;
+        u.onend = go; u.onerror = go;
+        speechSynthesis.speak(u);
+        log('음성 출력 준비');
+      } catch (e) {}
+      setTimeout(go, 800);
+    } else {
+      go();
     }
     try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
   }
@@ -405,6 +440,7 @@
     running = false;
     clearTimeout(silenceTimer);
     try { rec && rec.stop(); } catch (e) {}
+    rec = null;
     $('big').textContent = '통역 시작';
     $('big').classList.remove('stop');
     setStatus('대기 중', false);
